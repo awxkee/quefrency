@@ -27,9 +27,10 @@
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 use crate::avx::lnf::_mm256_ln_ps;
+use crate::basic_converter::power_floor;
 use crate::{CepstrumConverter, CepstrumSample};
 use num_complex::Complex;
-use num_traits::{Float, Zero};
+use num_traits::Zero;
 use std::arch::x86_64::*;
 
 pub(crate) struct AvxCepstrumF32 {
@@ -52,9 +53,58 @@ fn avx_zip(a: __m256, other: __m256) -> [__m256; 2] {
 }
 
 impl AvxCepstrumF32 {
+    /// Largest `re² + im²` of the frame, which the floor is derived from.
+    #[target_feature(enable = "avx2", enable = "fma")]
+    fn max_power(in_out: &[Complex<f32>]) -> f32 {
+        // Two accumulators, since the latency of the maximum is what limits this pass.
+        // The order of the lanes does not matter for the maximum, so `hadd` needs no fix-up here.
+        let mut vmax0 = _mm256_setzero_ps();
+        let mut vmax1 = _mm256_setzero_ps();
+        for chunk_16 in in_out.as_chunks::<16>().0.iter() {
+            let q0 = unsafe { _mm256_loadu_ps(chunk_16.as_ptr().cast()) };
+            let q1 = unsafe { _mm256_loadu_ps(chunk_16[4..].as_ptr().cast()) };
+            let q2 = unsafe { _mm256_loadu_ps(chunk_16[8..].as_ptr().cast()) };
+            let q3 = unsafe { _mm256_loadu_ps(chunk_16[12..].as_ptr().cast()) };
+            let q0_sqr = _mm256_mul_ps(q0, q0);
+            let q1_sqr = _mm256_mul_ps(q1, q1);
+            let q2_sqr = _mm256_mul_ps(q2, q2);
+            let q3_sqr = _mm256_mul_ps(q3, q3);
+            vmax0 = _mm256_max_ps(vmax0, _mm256_hadd_ps(q0_sqr, q1_sqr));
+            vmax1 = _mm256_max_ps(vmax1, _mm256_hadd_ps(q2_sqr, q3_sqr));
+        }
+        let mut vmax = _mm256_max_ps(vmax0, vmax1);
+        let rem0 = in_out.as_chunks::<16>().1;
+        for chunk_8 in rem0.as_chunks::<8>().0.iter() {
+            let q0 = unsafe { _mm256_loadu_ps(chunk_8.as_ptr().cast()) };
+            let q1 = unsafe { _mm256_loadu_ps(chunk_8[4..].as_ptr().cast()) };
+            let q0_sqr = _mm256_mul_ps(q0, q0);
+            let q1_sqr = _mm256_mul_ps(q1, q1);
+            vmax = _mm256_max_ps(vmax, _mm256_hadd_ps(q0_sqr, q1_sqr));
+        }
+        let rem1 = in_out.as_chunks::<8>().1;
+        for chunk_4 in rem1.as_chunks::<4>().0.iter() {
+            let q0 = unsafe { _mm256_loadu_ps(chunk_4.as_ptr().cast()) };
+            let q0_sqr = _mm256_mul_ps(q0, q0);
+            vmax = _mm256_max_ps(vmax, _mm256_hadd_ps(q0_sqr, _mm256_setzero_ps()));
+        }
+        let mut m = _mm_max_ps(
+            _mm256_castps256_ps128(vmax),
+            _mm256_extractf128_ps::<1>(vmax),
+        );
+        m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+        m = _mm_max_ss(m, _mm_movehdup_ps(m));
+        let mut max_power = _mm_cvtss_f32(m);
+        let rem2 = in_out.as_chunks::<4>().1;
+        for src in rem2.iter() {
+            max_power = max_power.max(f32::mul_add(src.re, src.re, src.im * src.im));
+        }
+        max_power
+    }
+
     #[target_feature(enable = "avx2", enable = "fma")]
     fn convert_impl(&self, in_out: &mut [Complex<f32>]) {
-        let eps = _mm256_set1_ps(f32::EPSILON);
+        let floor = power_floor(Self::max_power(in_out));
+        let eps = _mm256_set1_ps(floor);
         let norm = _mm256_set1_ps(self.norm);
         for chunk_4 in in_out.as_chunks_mut::<8>().0.iter_mut() {
             let q0 = unsafe { _mm256_loadu_ps(chunk_4.as_ptr().cast()) };
@@ -87,7 +137,7 @@ impl AvxCepstrumF32 {
         let rem2 = in_out.as_chunks_mut::<4>().1;
         for dst in rem2.iter_mut() {
             let q = f32::mul_add(dst.re, dst.re, dst.im * dst.im);
-            *dst = Complex::new((q + f32::epsilon()).c_log() * self.norm, f32::zero());
+            *dst = Complex::new((q + floor).c_log() * self.norm, f32::zero());
         }
     }
 }

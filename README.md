@@ -9,9 +9,12 @@ cargo add quefrency
 # Usage
 
 ```rust
-let signal = vec![0.; 512];
-let cepstrum = crate::make_cepstrum_f32(512, true).unwrap();
-cepstrum.execute(&mut input).unwrap();
+use quefrency::make_cepstrum_f32;
+
+let mut signal = vec![0f32; 512];
+let cepstrum = make_cepstrum_f32(512, true).unwrap();
+// In place: `signal` holds the cepstrum afterwards.
+cepstrum.execute(&mut signal).unwrap();
 ```
 
 This project is licensed under either of
