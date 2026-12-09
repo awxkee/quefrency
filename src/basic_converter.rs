@@ -29,7 +29,20 @@
 use crate::mla::fmla;
 use crate::{CepstrumConverter, CepstrumSample};
 use num_complex::Complex;
-use num_traits::AsPrimitive;
+use num_traits::{AsPrimitive, Float};
+
+/// Floor that is added to the power spectrum of one frame before the logarithm.
+///
+/// The floor is relative to the frame, `(ε·max|X[k]|)²` where ε is the machine epsilon of `T`,
+/// so scaling the input by `g` moves `c[0]` by `2·ln(g)` and leaves every other coefficient as is.
+/// It sits at the rounding level of the spectrum and matters only for bins that are numerically zero.
+///
+/// The absolute minimum keeps an all-zero frame finite, and keeps `power + floor` a normal number,
+/// which the vector logarithms rely on.
+#[inline(always)]
+pub(crate) fn power_floor<T: Float>(max_power: T) -> T {
+    (max_power * T::epsilon() * T::epsilon()).max(T::min_positive_value())
+}
 
 pub(crate) struct BasicCepstrumConverter<T> {
     pub(crate) norm: T,
@@ -40,17 +53,17 @@ where
     f64: AsPrimitive<T>,
 {
     fn convert(&self, in_out: &mut [Complex<T>]) {
-        let normalize = self.norm - 1f64.as_();
-        if normalize < 1e-6f64.as_() {
-            for dst in in_out.iter_mut() {
-                let q = fmla(dst.re, dst.re, dst.im * dst.im);
-                *dst = Complex::new((q + T::epsilon()).c_log() * self.norm, T::zero());
-            }
-        } else {
-            for dst in in_out.iter_mut() {
-                let q = fmla(dst.re, dst.re, dst.im * dst.im);
-                *dst = Complex::new((q + T::epsilon()).c_log(), T::zero());
-            }
+        // First pass: the power of every bin goes to its real part, and the largest one is tracked.
+        let mut max_power = T::zero();
+        for dst in in_out.iter_mut() {
+            let q = fmla(dst.re, dst.re, dst.im * dst.im);
+            max_power = max_power.max(q);
+            dst.re = q;
+        }
+        let floor = power_floor(max_power);
+        // `norm` is either 1 or 1 / len, so one loop serves both the plain and the normalized plan.
+        for dst in in_out.iter_mut() {
+            *dst = Complex::new((dst.re + floor).c_log() * self.norm, T::zero());
         }
     }
 }

@@ -26,11 +26,12 @@
  * // OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
+use crate::basic_converter::power_floor;
 use crate::mla::fmla;
 use crate::neon::lnf::vlnq_f32;
 use crate::{CepstrumConverter, CepstrumSample};
 use num_complex::Complex;
-use num_traits::{Float, Zero};
+use num_traits::Zero;
 use std::arch::aarch64::*;
 
 pub(crate) struct NeonCepstrumF32 {
@@ -38,9 +39,51 @@ pub(crate) struct NeonCepstrumF32 {
 }
 
 impl NeonCepstrumF32 {
+    /// Largest `re² + im²` of the frame, which the floor is derived from.
+    #[target_feature(enable = "neon")]
+    fn max_power(in_out: &[Complex<f32>]) -> f32 {
+        // Two accumulators, since the latency of the maximum is what limits this pass.
+        let mut vmax0 = vdupq_n_f32(0.);
+        let mut vmax1 = vdupq_n_f32(0.);
+        for chunk_8 in in_out.as_chunks::<8>().0.iter() {
+            let q0 = unsafe { vld1q_f32(chunk_8.as_ptr().cast()) };
+            let q1 = unsafe { vld1q_f32(chunk_8[2..].as_ptr().cast()) };
+            let q2 = unsafe { vld1q_f32(chunk_8[4..].as_ptr().cast()) };
+            let q3 = unsafe { vld1q_f32(chunk_8[6..].as_ptr().cast()) };
+            let q0_sqr = vmulq_f32(q0, q0);
+            let q1_sqr = vmulq_f32(q1, q1);
+            let q2_sqr = vmulq_f32(q2, q2);
+            let q3_sqr = vmulq_f32(q3, q3);
+            vmax0 = vmaxq_f32(vmax0, vpaddq_f32(q0_sqr, q1_sqr));
+            vmax1 = vmaxq_f32(vmax1, vpaddq_f32(q2_sqr, q3_sqr));
+        }
+        let mut vmax = vmaxq_f32(vmax0, vmax1);
+        let rem0 = in_out.as_chunks::<8>().1;
+        for chunk_4 in rem0.as_chunks::<4>().0.iter() {
+            let q0 = unsafe { vld1q_f32(chunk_4.as_ptr().cast()) };
+            let q1 = unsafe { vld1q_f32(chunk_4[2..].as_ptr().cast()) };
+            let q0_sqr = vmulq_f32(q0, q0);
+            let q1_sqr = vmulq_f32(q1, q1);
+            vmax = vmaxq_f32(vmax, vpaddq_f32(q0_sqr, q1_sqr));
+        }
+        let rem1 = in_out.as_chunks::<4>().1;
+        for chunk_2 in rem1.as_chunks::<2>().0.iter() {
+            let q0 = unsafe { vld1q_f32(chunk_2.as_ptr().cast()) };
+            let q0_sqr = vmulq_f32(q0, q0);
+            vmax = vmaxq_f32(vmax, vpaddq_f32(q0_sqr, vdupq_n_f32(0.)));
+        }
+        let mut max_power = vmaxvq_f32(vmax);
+        let rem2 = in_out.as_chunks::<2>().1;
+        for src in rem2.iter() {
+            max_power = max_power.max(fmla(src.re, src.re, src.im * src.im));
+        }
+        max_power
+    }
+
     #[target_feature(enable = "neon")]
     fn convert_impl(&self, in_out: &mut [Complex<f32>]) {
-        let eps = vdupq_n_f32(f32::EPSILON);
+        let floor = power_floor(Self::max_power(in_out));
+        let eps = vdupq_n_f32(floor);
         let norm = vdupq_n_f32(self.norm);
         for chunk_4 in in_out.as_chunks_mut::<4>().0.iter_mut() {
             let q0 = unsafe { vld1q_f32(chunk_4.as_ptr().cast()) };
@@ -72,7 +115,7 @@ impl NeonCepstrumF32 {
         let rem2 = in_out.as_chunks_mut::<2>().1;
         for dst in rem2.iter_mut() {
             let q = fmla(dst.re, dst.re, dst.im * dst.im);
-            *dst = Complex::new((q + f32::epsilon()).c_log() * self.norm, f32::zero());
+            *dst = Complex::new((q + floor).c_log() * self.norm, f32::zero());
         }
     }
 }
