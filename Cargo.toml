@@ -4,7 +4,7 @@ exclude = ["fuzz"]
 
 [package]
 name = "quefrency"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 description = "Computing cepstrum"
 readme = "./README.md"
@@ -19,10 +19,10 @@ rust-version = "1.90.0"
 include = ["/src/", "/README.md", "/LICENSE.md", "/LICENSE-APACHE.md"]
 
 [dependencies]
-zaft = "0.3.5"
+zaft = "0.3.18"
 num-traits = "0.2.19"
 num-complex = "0.4.6"
-pxfm = "0.1.28"
+pxfm = "0.2.0"
 
 [features]
 default = ["neon", "avx"]
